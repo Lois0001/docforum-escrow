@@ -2,6 +2,10 @@ import type {
   CreatedEscrow,
   CreateEscrowParams,
   CreatePooledQuorumEscrowParams,
+  AcceptParams,
+  CancelParams,
+  TopUpParams,
+  TransferPayeeParams,
   Escrow,
   EscrowStatus,
   PooledEscrow,
@@ -34,7 +38,11 @@ export type FakeOperation =
   | "getEscrow"
   | "getPooled"
   | "release"
-  | "refund";
+  | "refund"
+  | "accept"
+  | "cancel"
+  | "topUp"
+  | "transferPayee";
 
 /** One queued failure for {@link FakeEscrowClient.failNext}. */
 export interface FakeFailure {
@@ -56,6 +64,11 @@ export type FakeEscrowErrorCode =
   | "DuplicateReleaser"
   | "ConditionRefTooLong"
   | "NotPooled"
+  | "AcceptanceNotConfigured"
+  | "AlreadyAccepted"
+  | "AcceptanceRequired"
+  | "InvalidNewPayee"
+  | "NotSupportedForPooled"
   | "Timeout"
   | "RpcError";
 
@@ -255,6 +268,55 @@ export class FakeEscrowClient {
       throw new FakeEscrowError("Unauthorized");
     }
     record.status = "Refunded";
+    return { txHash: `fake-tx-${++this.nextTx}` };
+  }
+
+  /** Payee acceptance for an escrow created with requiresAcceptance. */
+  async accept(params: AcceptParams): Promise<{ txHash: string }> {
+    const record = this.getRecord(params.escrowId);
+    this.maybeFail("accept", record);
+    this.requireFunded(record);
+    if (signerAddress(params.payee) !== record.payee) throw new FakeEscrowError("Unauthorized");
+    if (!record.requiresAcceptance) throw new FakeEscrowError("AcceptanceNotConfigured");
+    if (record.acceptedAt !== undefined) throw new FakeEscrowError("AlreadyAccepted");
+    record.acceptedAt = this.clock();
+    return { txHash: `fake-tx-${++this.nextTx}` };
+  }
+
+  /** Payer cancellation before the configured payee has accepted. */
+  async cancel(params: CancelParams): Promise<{ txHash: string }> {
+    const record = this.getRecord(params.escrowId);
+    this.maybeFail("cancel", record);
+    this.requireFunded(record);
+    if (signerAddress(params.payer) !== record.payer) throw new FakeEscrowError("Unauthorized");
+    if (!record.requiresAcceptance) throw new FakeEscrowError("AcceptanceNotConfigured");
+    if (record.acceptedAt !== undefined) throw new FakeEscrowError("AlreadyAccepted");
+    record.status = "Cancelled";
+    return { txHash: `fake-tx-${++this.nextTx}` };
+  }
+
+  /** Adds positive token units to a funded escrow from its original payer. */
+  async topUp(params: TopUpParams): Promise<{ txHash: string }> {
+    const record = this.getRecord(params.escrowId);
+    this.maybeFail("topUp", record);
+    this.requireFunded(record);
+    if (signerAddress(params.payer) !== record.payer) throw new FakeEscrowError("Unauthorized");
+    if (this.pooledEscrows.has(params.escrowId)) throw new FakeEscrowError("NotSupportedForPooled");
+    if (params.amount <= 0n) throw new FakeEscrowError("InvalidAmount");
+    record.amount += params.amount;
+    return { txHash: `fake-tx-${++this.nextTx}` };
+  }
+
+  /** Transfers the payout destination with the current payee's authorization. */
+  async transferPayee(params: TransferPayeeParams): Promise<{ txHash: string }> {
+    const record = this.getRecord(params.escrowId);
+    this.maybeFail("transferPayee", record);
+    this.requireFunded(record);
+    if (signerAddress(params.currentPayee) !== record.payee) throw new FakeEscrowError("Unauthorized");
+    if (params.newPayee === record.payer || params.newPayee === record.payee || params.newPayee.length === 0) {
+      throw new FakeEscrowError("InvalidNewPayee");
+    }
+    record.payee = params.newPayee;
     return { txHash: `fake-tx-${++this.nextTx}` };
   }
 
