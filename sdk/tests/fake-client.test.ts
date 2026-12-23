@@ -3,6 +3,8 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { FakeClock, FakeEscrowClient } from "../src/testing/fake-client.js";
 import { registerEscrowConformanceSuite } from "./conformance.js";
 
+const PAYEE_FOR_TEST = "GPAYEE";
+const OTHER_PAYEE_FOR_TEST = "GOTHERPAYEE";
 const clock = new FakeClock(1_800_000_000n);
 const client = () => new FakeEscrowClient({ contractId: "CFakeContract", clock: () => clock.now() });
 const payer = Keypair.random();
@@ -207,5 +209,57 @@ describe("FakeEscrowClient pooled quorum creation (issue #535)", () => {
     const fake = client();
     const created = await fundedEscrow(fake);
     await expect(fake.getPooled(created.escrowId)).rejects.toMatchObject({ code: "NotPooled" });
+  });
+});
+
+
+describe("FakeEscrowClient lifecycle amendments (issue #614)", () => {
+  it("accepts once using the fake clock and rejects an unconfigured or wrong payee", async () => {
+    const fake = client();
+    const created = await fake.createEscrow({ payer, payee: PAYEE_FOR_TEST, token: "CTOKEN", amount: 500n, conditionRef: "accept-test", releaser: releaser.publicKey(), requiresAcceptance: true });
+    await expect(fake.accept({ escrowId: created.escrowId, payee: stranger })).rejects.toMatchObject({ code: "Unauthorized" });
+    await fake.accept({ escrowId: created.escrowId, payee: PAYEE_FOR_TEST });
+    expect(await fake.getEscrow(created.escrowId)).toMatchObject({ acceptedAt: clock.now() });
+    await expect(fake.accept({ escrowId: created.escrowId, payee: PAYEE_FOR_TEST })).rejects.toMatchObject({ code: "AlreadyAccepted" });
+  });
+
+  it("allows payer cancellation only before acceptance", async () => {
+    const fake = client();
+    const created = await fake.createEscrow({ payer, payee: PAYEE_FOR_TEST, token: "CTOKEN", amount: 500n, conditionRef: "cancel-test", releaser: releaser.publicKey(), requiresAcceptance: true });
+    await expect(fake.cancel({ escrowId: created.escrowId, payer: stranger })).rejects.toMatchObject({ code: "Unauthorized" });
+    await fake.cancel({ escrowId: created.escrowId, payer });
+    expect(await fake.getStatus(created.escrowId)).toBe("Cancelled");
+  });
+
+  it("tops up only a funded escrow from its original payer", async () => {
+    const fake = client();
+    const created = await fundedEscrow(fake);
+    await expect(fake.topUp({ escrowId: created.escrowId, payer: stranger, amount: 5n })).rejects.toMatchObject({ code: "Unauthorized" });
+    await expect(fake.topUp({ escrowId: created.escrowId, payer, amount: 0n })).rejects.toMatchObject({ code: "InvalidAmount" });
+    await fake.topUp({ escrowId: created.escrowId, payer, amount: 50n });
+    expect((await fake.getEscrow(created.escrowId)).amount).toBe(550n);
+  });
+
+  it("transfers the payee only with the current payee's authorization", async () => {
+    const fake = client();
+    const created = await fake.createEscrow({ payer, payee: PAYEE_FOR_TEST, token: "CTOKEN", amount: 500n, conditionRef: "transfer-test", releaser: releaser.publicKey() });
+    await expect(fake.transferPayee({ escrowId: created.escrowId, currentPayee: stranger, newPayee: OTHER_PAYEE_FOR_TEST })).rejects.toMatchObject({ code: "Unauthorized" });
+    await expect(fake.transferPayee({ escrowId: created.escrowId, currentPayee: payer, newPayee: payer.publicKey() })).rejects.toMatchObject({ code: "InvalidNewPayee" });
+    await fake.transferPayee({ escrowId: created.escrowId, currentPayee: PAYEE_FOR_TEST, newPayee: OTHER_PAYEE_FOR_TEST });
+    expect((await fake.getEscrow(created.escrowId)).payee).toBe(OTHER_PAYEE_FOR_TEST);
+  });
+
+  it("supports failNext for each new operation", async () => {
+    const fake = client();
+    const gated = await fake.createEscrow({ payer, payee: PAYEE_FOR_TEST, token: "CTOKEN", amount: 500n, conditionRef: "failure-accept", releaser: releaser.publicKey(), requiresAcceptance: true });
+    fake.failNext("accept", { kind: "rpcError" });
+    await expect(fake.accept({ escrowId: gated.escrowId, payee: PAYEE_FOR_TEST })).rejects.toMatchObject({ code: "RpcError" });
+    fake.failNext("cancel", { kind: "timeout" });
+    await expect(fake.cancel({ escrowId: gated.escrowId, payer })).rejects.toMatchObject({ code: "Timeout" });
+    const normal = await fundedEscrow(fake);
+    fake.failNext("topUp", { kind: "rpcError" });
+    await expect(fake.topUp({ escrowId: normal.escrowId, payer, amount: 1n })).rejects.toMatchObject({ code: "RpcError" });
+    fake.failNext("transferPayee", { kind: "timeout" });
+    await expect(fake.transferPayee({ escrowId: normal.escrowId, currentPayee: "GPAYEE", newPayee: OTHER_PAYEE_FOR_TEST })).rejects.toMatchObject({ code: "Timeout" });
   });
 });
